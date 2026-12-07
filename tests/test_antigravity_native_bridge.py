@@ -2202,3 +2202,22 @@ def test_ensure_agy_feedback_survey_disabled_write_failure_never_raises(
     leftover = [p.name for p in settings.parent.iterdir() if p.name != settings.name]
     assert leftover == []
     assert "could not write" in caplog.text
+
+
+def test_agy_rpc_env_is_fresh_per_launch_without_host_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    from uuid import UUID
+
+    from omnigent.antigravity_native_bridge import build_agy_rpc_env
+
+    key = "ANTIGRAVITY_SERVER_CSRF_TOKEN"
+    monkeypatch.setenv(key, "ambient-token-must-not-be-reused")
+    first = build_agy_rpc_env()
+    second = build_agy_rpc_env()
+    assert set(first) == {key}
+    assert UUID(first[key]).version == 4
+    assert UUID(second[key]).version == 4
+    assert first != second
+    assert os.environ[key] == "ambient-token-must-not-be-reused"

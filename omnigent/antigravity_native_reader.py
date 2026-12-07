@@ -60,6 +60,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import UUID
 
 import httpx
 
@@ -67,8 +68,10 @@ from omnigent._native_post_delivery import post_session_event_with_retry
 from omnigent.antigravity_native_bridge import (
     ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
     AntigravityNativeBridgeState,
+    agy_gemini_dir,
     is_placeholder_conversation_id,
     read_bridge_state,
+    read_tmux_info,
     write_bridge_state,
 )
 from omnigent.antigravity_native_rpc import (
@@ -78,6 +81,7 @@ from omnigent.antigravity_native_rpc import (
     get_all_cascade_trajectories,
     get_available_models,
     get_trajectory_steps,
+    resolve_pane_agy_rpc_port_state,
     stream_agent_state_updates,
 )
 
@@ -793,19 +797,101 @@ def _resolve_rpc_port(cascade_id: str) -> int | None:
     return None
 
 
+def _placeholder_recovery_candidate(bridge_dir: Path, summaries: dict[str, object]) -> str | None:
+    """Find one used root with a conversation database inside this bridge."""
+    candidates: list[str] = []
+    for cascade_id, summary in summaries.items():
+        if not isinstance(cascade_id, str) or not isinstance(summary, dict):
+            continue
+        try:
+            if str(UUID(cascade_id)) != cascade_id:
+                continue
+        except ValueError:
+            continue
+        metadata = summary.get("trajectoryMetadata")
+        step_count = summary.get("stepCount")
+        if (
+            summary.get("trajectoryType") != _TRAJECTORY_TYPE_CASCADE
+            or not isinstance(metadata, dict)
+            or metadata.get("rootConversationId") != cascade_id
+            or _summary_is_child_trajectory(cascade_id, summary)
+            or not isinstance(step_count, int)
+            or isinstance(step_count, bool)
+            or step_count <= 0
+            or _parse_activity_timestamp(summary.get("lastUserInputTime")) is None
+        ):
+            continue
+        database = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "conversations"
+        database /= f"{cascade_id}.db"
+        try:
+            if (
+                database.is_symlink()
+                or not database.is_file()
+                or not database.resolve(strict=True).is_relative_to(bridge_dir.resolve())
+            ):
+                continue
+        except (OSError, RuntimeError):
+            continue
+        candidates.append(cascade_id)
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _recover_placeholder_cascade(
+    bridge_dir: Path, session_id: str
+) -> tuple[str, int, dict[str, str]] | None:
+    """Bind a stranded placeholder using only this bridge's advertised agy pane."""
+    state = read_bridge_state(bridge_dir)
+    tmux_info = read_tmux_info(bridge_dir)
+    if (
+        state is None
+        or state.session_id != session_id
+        or not is_placeholder_conversation_id(state.conversation_id)
+        or tmux_info is None
+    ):
+        return None
+    try:
+        owned = resolve_pane_agy_rpc_port_state(
+            Path(tmux_info["socket_path"]), tmux_info["tmux_target"]
+        )
+        if not owned.agy_found or owned.port is None:
+            return None
+        payload = get_all_cascade_trajectories(owned.port)
+        summaries = payload.get("trajectorySummaries")
+        if not isinstance(summaries, dict):
+            return None
+        cascade_id = _placeholder_recovery_candidate(bridge_dir, summaries)
+        if cascade_id is None or not _conversation_matches(owned.port, cascade_id):
+            return None
+        # RPC probes may outlive a pane restart or another writer's binding.
+        if read_tmux_info(bridge_dir) != tmux_info or read_bridge_state(bridge_dir) != state:
+            return None
+        write_bridge_state(
+            bridge_dir,
+            AntigravityNativeBridgeState(
+                session_id=session_id,
+                conversation_id=cascade_id,
+                active_turn_id=state.active_turn_id,
+            ),
+        )
+    except (OSError, ValueError, httpx.HTTPError, AntigravityRpcError):
+        _logger.debug("agy placeholder recovery not ready: bridge_dir=%s", bridge_dir)
+        return None
+    return cascade_id, owned.port, tmux_info
+
+
 async def _discover(
     bridge_dir: Path,
     *,
+    session_id: str,
     poll_interval_s: float,
     stop: StopPredicate,
-) -> tuple[str, int] | None:
+) -> tuple[str, int, dict[str, str] | None] | None:
     """
     Resolve ``(cascade_id, port)``, polling until ready or asked to stop.
 
-    Two stages, each "poll until ready, never guess": first the real cascade id
-    from bridge state (past the launcher placeholder), then the connect-RPC port
-    that confirms ownership of that cascade. Discovery work (file read + blocking
-    httpx TLS probes) runs in a worker thread so the event loop stays responsive.
+    Resolve persisted bindings normally. A stranded launcher placeholder can
+    recover only from the advertised pane, with one used, locally owned root.
+    Blocking filesystem and RPC probes run in a worker thread.
 
     Readiness is checked BEFORE ``stop`` each round, so a discovery that resolves
     immediately consumes none of the caller's poll budget — ``stop`` is a
@@ -813,24 +899,37 @@ async def _discover(
     happy path pays. Discovery therefore always attempts at least one resolution.
 
     :param bridge_dir: Native Antigravity bridge directory.
+    :param session_id: Omnigent session that must still own the bridge.
     :param poll_interval_s: Seconds to wait between discovery polls.
     :param stop: Predicate consulted only when a round did NOT resolve; when it
         returns ``True`` the discovery loop gives up (the runner owns restart).
-    :returns: ``(cascade_id, port)`` once both resolve, or ``None`` if ``stop``
-        fired before discovery completed.
+    :returns: ``(cascade_id, port, recovered_tmux_info)`` when ready; the last
+        field is ``None`` for an existing binding. ``None`` means discovery stopped.
     """
     while True:
         cascade_id = await asyncio.to_thread(_resolve_cascade_id, bridge_dir)
-        if cascade_id is not None:
+        if cascade_id is None:
+            recovered = await asyncio.to_thread(
+                _recover_placeholder_cascade, bridge_dir, session_id
+            )
+            if recovered is not None:
+                return recovered
+        else:
             port = await asyncio.to_thread(_resolve_rpc_port, cascade_id)
-            if port is not None:
+            state = await asyncio.to_thread(read_bridge_state, bridge_dir)
+            if (
+                port is not None
+                and state is not None
+                and state.session_id == session_id
+                and state.conversation_id == cascade_id
+            ):
                 _logger.info(
                     "agy RPC reader bound: bridge_dir=%s cascade=%s port=%s",
                     bridge_dir,
                     cascade_id,
                     port,
                 )
-                return cascade_id, port
+                return cascade_id, port, None
         if stop():
             return None
         await _sleep(poll_interval_s)
@@ -1020,10 +1119,28 @@ async def supervise_reader(
     """
     should_stop: StopPredicate = stop if stop is not None else (lambda: False)
 
-    discovered = await _discover(bridge_dir, poll_interval_s=poll_interval_s, stop=should_stop)
+    discovered = await _discover(
+        bridge_dir, session_id=session_id, poll_interval_s=poll_interval_s, stop=should_stop
+    )
     if discovered is None:
         return None
-    cascade_id, port = discovered
+    cascade_id, port, recovered_tmux_info = discovered
+    if recovered_tmux_info is not None:
+        binding = read_bridge_state(bridge_dir)
+        if (
+            binding is None
+            or binding.session_id != session_id
+            or binding.conversation_id != cascade_id
+            or read_tmux_info(bridge_dir) != recovered_tmux_info
+        ):
+            return None
+        await _record_external_session_id(client, session_id, cascade_id)
+        _logger.info(
+            "agy reader recovered placeholder: session=%s cascade=%s port=%s",
+            session_id,
+            cascade_id,
+            port,
+        )
 
     # One set of cross-poll/cross-frame trackers per reader run, shared by BOTH
     # the stream path and the poll fallback so a fall-through after a partial

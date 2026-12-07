@@ -4775,6 +4775,7 @@ async def _auto_create_antigravity_terminal(
         AntigravityNativeBridgeState,
         agy_gemini_dir,
         agy_home_dir,
+        build_agy_rpc_env,
         clear_bridge_state,
         ensure_agy_feedback_survey_disabled,
         prepare_bridge_dir,
@@ -4888,6 +4889,7 @@ async def _auto_create_antigravity_terminal(
             bridge_dir,
             trusted_workspace=workspace,
         ),
+        **build_agy_rpc_env(),
     }
     # agy's periodic feedback survey shares its "esc to cancel" footer with the
     # running-turn marker, so a web turn injected while it is up is misread as an

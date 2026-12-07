@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -216,6 +217,17 @@ def bridge_dir_for_bridge_id(bridge_id: str) -> Path:
     """
     digest = hashlib.sha256(bridge_id.encode("utf-8")).hexdigest()[:32]
     return _BRIDGE_ROOT / digest
+
+
+def build_agy_rpc_env() -> dict[str, str]:
+    """Give one native terminal a fresh CSRF credential without exposing it in argv.
+
+    agy 1.5.25 accepts this server environment variable before opening its local
+    RPC listeners. Discovery reads it only from the identified agy process and
+    binds it to that process's sockets. Do not reuse an inherited host token or
+    write this credential to the shared OAuth profile or bridge metadata.
+    """
+    return {"ANTIGRAVITY_SERVER_CSRF_TOKEN": str(uuid.uuid4())}
 
 
 def build_antigravity_native_spawn_env(

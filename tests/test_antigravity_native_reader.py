@@ -59,8 +59,13 @@ import httpx
 import pytest
 
 from omnigent import antigravity_native_reader as reader
-from omnigent.antigravity_native_bridge import read_bridge_state
-from omnigent.antigravity_native_rpc import AntigravityRpcError
+from omnigent.antigravity_native_bridge import (
+    AntigravityNativeBridgeState,
+    agy_gemini_dir,
+    read_bridge_state,
+    write_bridge_state,
+)
+from omnigent.antigravity_native_rpc import AntigravityRpcError, PaneAgyResolution
 from omnigent.antigravity_native_steps import PendingInteraction
 
 # ---------------------------------------------------------------------------
@@ -1471,8 +1476,280 @@ async def test_value_error_does_not_crash_loop(
 
 
 # ---------------------------------------------------------------------------
-# Discovery: a placeholder cascade id is treated as "not ready"
+# Discovery: recover a placeholder only from its own used TUI conversation
 # ---------------------------------------------------------------------------
+
+
+def _placeholder_recovery_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, dict[str, Any], list[tuple[Path, str]]]:
+    bridge_dir = _bridge_dir(tmp_path)
+    write_bridge_state(
+        bridge_dir,
+        AntigravityNativeBridgeState(_SESSION_ID, "agy_conv_placeholder", "turn_pending"),
+    )
+    tmux_info = {"socket_path": str(tmp_path / "tmux.sock"), "tmux_target": "%7"}
+    (bridge_dir / "tmux.json").write_text(json.dumps(tmux_info), encoding="utf-8")
+    database = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "conversations"
+    database.mkdir(parents=True)
+    (database / f"{_CASCADE_ID}.db").write_bytes(b"owned conversation")
+    payload: dict[str, Any] = {
+        "trajectorySummaries": {
+            _CASCADE_ID: {
+                "trajectoryType": "CORTEX_TRAJECTORY_TYPE_CASCADE",
+                "trajectoryMetadata": {"rootConversationId": _CASCADE_ID},
+                "stepCount": 2,
+                "lastUserInputTime": "2026-12-07T12:00:00Z",
+            }
+        }
+    }
+    pane_probes: list[tuple[Path, str]] = []
+
+    def _owned_port(socket_path: Path, tmux_target: str) -> PaneAgyResolution:
+        pane_probes.append((socket_path, tmux_target))
+        return PaneAgyResolution(agy_found=True, port=_PORT)
+
+    def _no_global_scan() -> list[int]:
+        raise AssertionError("placeholder recovery must not scan other agy processes")
+
+    monkeypatch.setattr(reader, "resolve_pane_agy_rpc_port_state", _owned_port, raising=False)
+    monkeypatch.setattr(reader, "_candidate_agy_rpc_ports", _no_global_scan)
+    monkeypatch.setattr(reader, "get_all_cascade_trajectories", lambda port: payload)
+    monkeypatch.setattr(
+        reader, "_conversation_matches", lambda port, cid: (port, cid) == (_PORT, _CASCADE_ID)
+    )
+    return bridge_dir, payload, pane_probes
+
+
+async def _run_placeholder_recovery(
+    bridge_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> list[tuple[str, object]]:
+    observed: list[tuple[str, object]] = []
+
+    class _Client:
+        async def patch(self, url: str, *, json: object) -> httpx.Response:
+            observed.append((url, json))
+            return httpx.Response(200)
+
+    async def _stream(**kwargs: Any) -> None:
+        observed.append(("stream", (kwargs["session_id"], kwargs["cascade_id"], kwargs["port"])))
+
+    async def _pending(_cid: str, _port: int, _interaction: PendingInteraction) -> None:
+        return None
+
+    monkeypatch.setattr(reader, "_stream_loop", _stream)
+    await reader.supervise_reader(
+        bridge_dir,
+        _SESSION_ID,
+        client=cast(httpx.AsyncClient, _Client()),
+        on_pending_interaction=_pending,
+        poll_interval_s=0,
+        stop=lambda: True,
+    )
+    return observed
+
+
+@pytest.mark.asyncio
+async def test_placeholder_recovery_binds_owned_tui_and_records_resume_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A successful first TUI turn becomes readable even when cold-start failed."""
+    bridge_dir, _payload, pane_probes = _placeholder_recovery_setup(tmp_path, monkeypatch)
+
+    observed = await _run_placeholder_recovery(bridge_dir, monkeypatch)
+
+    assert observed == [
+        (f"/v1/sessions/{_SESSION_ID}", {"external_session_id": _CASCADE_ID}),
+        ("stream", (_SESSION_ID, _CASCADE_ID, _PORT)),
+    ]
+    assert read_bridge_state(bridge_dir) == AntigravityNativeBridgeState(
+        _SESSION_ID, _CASCADE_ID, "turn_pending"
+    )
+    assert pane_probes == [(tmp_path / "tmux.sock", "%7")]
+
+
+@pytest.mark.asyncio
+async def test_placeholder_recovery_leaves_existing_cold_start_binding_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An existing unused cold-start cascade must not become the durable resume ID."""
+    bridge_dir, payload, pane_probes = _placeholder_recovery_setup(tmp_path, monkeypatch)
+    payload["trajectorySummaries"][_CASCADE_ID]["stepCount"] = 0
+    write_bridge_state(bridge_dir, AntigravityNativeBridgeState(_SESSION_ID, _CASCADE_ID))
+    monkeypatch.setattr(reader, "_candidate_agy_rpc_ports", lambda: [_PORT])
+
+    assert await _run_placeholder_recovery(bridge_dir, monkeypatch) == [
+        ("stream", (_SESSION_ID, _CASCADE_ID, _PORT))
+    ]
+    assert pane_probes == []
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "missing_db",
+        "symlink_db",
+        "foreign_db_directory",
+        "child",
+        "foreign_root",
+        "missing_metadata",
+        "empty",
+        "boolean_count",
+        "no_user_activity",
+        "non_cascade",
+        "ambiguous",
+        "metadata_mismatch",
+        "missing_pane",
+        "unresolved_port",
+        "foreign_session",
+        "invalid_id",
+    ],
+)
+@pytest.mark.asyncio
+async def test_placeholder_recovery_rejects_unproven_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: str
+) -> None:
+    """Incomplete ownership or ambiguous history never writes a session binding."""
+    bridge_dir, payload, _probes = _placeholder_recovery_setup(tmp_path, monkeypatch)
+    summaries = payload["trajectorySummaries"]
+    summary = summaries[_CASCADE_ID]
+    database_dir = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "conversations"
+    database = database_dir / f"{_CASCADE_ID}.db"
+    if invalid == "missing_db":
+        database.unlink()
+    elif invalid == "symlink_db":
+        foreign = tmp_path / "foreign.db"
+        database.rename(foreign)
+        database.symlink_to(foreign)
+    elif invalid == "foreign_db_directory":
+        foreign = tmp_path / "foreign_conversations"
+        database_dir.rename(foreign)
+        database_dir.symlink_to(foreign, target_is_directory=True)
+    elif invalid == "child":
+        summary["trajectoryMetadata"]["parentConversationId"] = "parent"
+    elif invalid == "foreign_root":
+        summary["trajectoryMetadata"]["rootConversationId"] = "parent"
+    elif invalid == "missing_metadata":
+        summary.pop("trajectoryMetadata")
+    elif invalid == "empty":
+        summary["stepCount"] = 0
+    elif invalid == "boolean_count":
+        summary["stepCount"] = True
+    elif invalid == "no_user_activity":
+        summary.pop("lastUserInputTime")
+        summary["lastModifiedTime"] = "2026-12-07T12:00:00Z"
+    elif invalid == "non_cascade":
+        summary["trajectoryType"] = "CORTEX_TRAJECTORY_TYPE_UNKNOWN"
+    elif invalid == "ambiguous":
+        sibling = "31415926-5358-4979-8323-846264338327"
+        summaries[sibling] = copy.deepcopy(summary)
+        summaries[sibling]["trajectoryMetadata"]["rootConversationId"] = sibling
+        (database_dir / f"{sibling}.db").write_bytes(b"another owned root")
+    elif invalid == "metadata_mismatch":
+        monkeypatch.setattr(reader, "_conversation_matches", lambda port, cid: False)
+    elif invalid == "missing_pane":
+        (bridge_dir / "tmux.json").unlink()
+    elif invalid == "unresolved_port":
+        monkeypatch.setattr(
+            reader,
+            "resolve_pane_agy_rpc_port_state",
+            lambda socket, target: PaneAgyResolution(agy_found=True, port=None),
+        )
+    elif invalid == "foreign_session":
+        write_bridge_state(
+            bridge_dir, AntigravityNativeBridgeState("another_session", "agy_conv_placeholder")
+        )
+    elif invalid == "invalid_id":
+        summaries["../outside"] = summaries.pop(_CASCADE_ID)
+        summary["trajectoryMetadata"]["rootConversationId"] = "../outside"
+    original_state = (bridge_dir / "state.json").read_bytes()
+
+    assert await _run_placeholder_recovery(bridge_dir, monkeypatch) == []
+    assert (bridge_dir / "state.json").read_bytes() == original_state
+
+
+@pytest.mark.parametrize("changed", ["binding", "owner", "pane", "active_turn"])
+@pytest.mark.asyncio
+async def test_placeholder_recovery_preserves_changes_during_rpc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str
+) -> None:
+    """An RPC result cannot overwrite state or pane ownership changed meanwhile."""
+    bridge_dir, _payload, _probes = _placeholder_recovery_setup(tmp_path, monkeypatch)
+    expected: list[bytes] = []
+
+    def _metadata_match(port: int, cid: str) -> bool:
+        if changed == "pane":
+            (bridge_dir / "tmux.json").write_text(
+                json.dumps({"socket_path": "/another/socket", "tmux_target": "%8"}),
+                encoding="utf-8",
+            )
+        else:
+            write_bridge_state(
+                bridge_dir,
+                AntigravityNativeBridgeState(
+                    "another_session" if changed == "owner" else _SESSION_ID,
+                    "31415926-5358-4979-8323-846264338327"
+                    if changed == "binding"
+                    else "agy_conv_placeholder",
+                    "new_turn" if changed == "active_turn" else "turn_pending",
+                ),
+            )
+        expected.append((bridge_dir / "state.json").read_bytes())
+        return True
+
+    monkeypatch.setattr(reader, "_conversation_matches", _metadata_match)
+    assert await _run_placeholder_recovery(bridge_dir, monkeypatch) == []
+    assert (bridge_dir / "state.json").read_bytes() == expected[0]
+
+
+@pytest.mark.parametrize("changed", ["owner", "binding", "pane"])
+@pytest.mark.asyncio
+async def test_placeholder_recovery_rechecks_before_recording_resume_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str
+) -> None:
+    """A late ownership change prevents both the resume PATCH and mirroring."""
+    bridge_dir, _payload, _probes = _placeholder_recovery_setup(tmp_path, monkeypatch)
+    real_write = reader.write_bridge_state
+
+    def _write_then_change(bd: Path, state: AntigravityNativeBridgeState) -> None:
+        real_write(bd, state)
+        if changed == "pane":
+            (bridge_dir / "tmux.json").unlink()
+        else:
+            real_write(
+                bd,
+                AntigravityNativeBridgeState(
+                    "another_session" if changed == "owner" else _SESSION_ID,
+                    "31415926-5358-4979-8323-846264338327"
+                    if changed == "binding"
+                    else _CASCADE_ID,
+                ),
+            )
+
+    monkeypatch.setattr(reader, "write_bridge_state", _write_then_change)
+    assert await _run_placeholder_recovery(bridge_dir, monkeypatch) == []
+
+
+@pytest.mark.asyncio
+async def test_placeholder_recovery_retries_a_transient_rpc_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unavailable RPC leaves the placeholder intact for the next reader poll."""
+    bridge_dir, payload, _probes = _placeholder_recovery_setup(tmp_path, monkeypatch)
+
+    def _failed_query(port: int) -> dict[str, object]:
+        raise httpx.ConnectError("owned agy is restarting")
+
+    monkeypatch.setattr(reader, "get_all_cascade_trajectories", _failed_query)
+    assert await _run_placeholder_recovery(bridge_dir, monkeypatch) == []
+    assert read_bridge_state(bridge_dir) == AntigravityNativeBridgeState(
+        _SESSION_ID, "agy_conv_placeholder", "turn_pending"
+    )
+    monkeypatch.setattr(reader, "get_all_cascade_trajectories", lambda port: payload)
+    assert await _run_placeholder_recovery(bridge_dir, monkeypatch) == [
+        (f"/v1/sessions/{_SESSION_ID}", {"external_session_id": _CASCADE_ID}),
+        ("stream", (_SESSION_ID, _CASCADE_ID, _PORT)),
+    ]
 
 
 @pytest.mark.asyncio
