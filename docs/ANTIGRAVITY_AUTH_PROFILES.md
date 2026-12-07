@@ -24,7 +24,7 @@ profile from inheriting the previous account's identity. The original profile
 and `~/.gemini` stay untouched. Plugins and skills still come from the real home.
 
 An explicit OAuth profile takes precedence over `GEMINI_API_KEY` for native AGY
-terminals. Omnigent removes that key from those terminal processes only; other
+terminals. Omnigent clears that key for those terminal processes only; other
 harnesses retain their environment. The selector is forwarded from the CLI to
 its host daemon and from the host to its runners. A running host service needs
 the selector in its service environment and a restart to apply it.
