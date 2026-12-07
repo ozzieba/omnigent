@@ -94,6 +94,37 @@ async def test_launch_terminal_body_uses_ensure_native_terminal_not_bridge_injec
     assert body.get("session_key") == "main"
 
 
+@pytest.mark.parametrize("selected", [False, True])
+async def test_launch_terminal_oauth_profile_masks_api_keys_in_supported_env_field(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selected: bool
+) -> None:
+    monkeypatch.delenv("OMNIGENT_ANTIGRAVITY_AUTH_DIR", raising=False)
+    if selected:
+        monkeypatch.setenv("OMNIGENT_ANTIGRAVITY_AUTH_DIR", str(tmp_path / ".gemini"))
+    monkeypatch.setenv("GEMINI_API_KEY", "other-harness-key")
+    seen: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.update(json.loads(request.content))
+        return httpx.Response(200, json={"id": "terminal_antigravity_main", "metadata": {}})
+
+    original_env = {"GEMINI_API_KEY": "spec-key", "UNRELATED_SETTING": "preserved"}
+    async with _mock_client(handler) as client:
+        await _mod._launch_antigravity_terminal(
+            client, "profile_test", argv=["agy"], env=original_env, command="agy"
+        )
+
+    spec = seen["spec"]
+    assert isinstance(spec, dict)
+    assert "env_unset" not in spec
+    env = spec["env"]
+    assert isinstance(env, dict)
+    assert env["GEMINI_API_KEY"] == ("" if selected else "spec-key")
+    assert env["UNRELATED_SETTING"] == "preserved"
+    assert original_env["GEMINI_API_KEY"] == "spec-key"
+    assert bridge_mod.os.environ["GEMINI_API_KEY"] == "other-harness-key"
+
+
 async def test_launch_terminal_passes_spec_args_without_binary() -> None:
     """
     The launch spec carries the agy args (sans the binary) and the command separately.

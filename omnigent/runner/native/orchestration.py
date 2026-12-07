@@ -4775,6 +4775,7 @@ async def _auto_create_antigravity_terminal(
         AntigravityNativeBridgeState,
         agy_gemini_dir,
         agy_home_dir,
+        agy_oauth_env_unset,
         clear_bridge_state,
         ensure_agy_feedback_survey_disabled,
         prepare_bridge_dir,
@@ -4975,6 +4976,7 @@ async def _auto_create_antigravity_terminal(
             command=argv[0],
             args=list(argv[1:]),
             env=env_overrides,
+            env_unset=agy_oauth_env_unset(),
             # Match the local ``omnigent antigravity`` terminal scrollback.
             scrollback=100_000,
             # Let agy's full-screen TUI escape sequences reach the web xterm.

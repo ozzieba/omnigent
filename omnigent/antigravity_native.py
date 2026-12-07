@@ -96,6 +96,7 @@ from omnigent.antigravity_native_bridge import (
     AntigravityNativeBridgeState,
     agy_gemini_dir,
     agy_home_dir,
+    agy_oauth_env_unset,
     bridge_dir_for_bridge_id,
     clear_bridge_state,
     ensure_agy_feedback_survey_disabled,
@@ -1499,7 +1500,8 @@ async def _launch_antigravity_terminal(
         # ``Path.cwd()`` here equals the runner workspace. See the same comment
         # in ``claude_native._claude_terminal_request``.
         "cwd": str(Path.cwd().resolve()),
-        "env": env,
+        # The generic terminal HTTP API carries env overrides, not env_unset.
+        "env": {**env, **dict.fromkeys(agy_oauth_env_unset(), "")},
         "scrollback": _ANTIGRAVITY_TERMINAL_SCROLLBACK_LINES,
         "tmux_allow_passthrough": True,
         "tmux_start_on_attach": True,

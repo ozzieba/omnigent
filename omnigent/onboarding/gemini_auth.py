@@ -82,6 +82,7 @@ GEMINI_OAUTH_CRED_PATHS: tuple[Path, ...] = (DEFAULT_GEMINI_OAUTH_CREDS, LINUX_G
 # both places.
 _OAUTH_CRED_FIELDS: tuple[str, ...] = ("access_token", "refresh_token")
 _GEMINI_API_KEY_ENV = "GEMINI_API_KEY"
+_AGY_AUTH_DIR_ENV = "OMNIGENT_ANTIGRAVITY_AUTH_DIR"
 
 
 def _file_carries_token(path: Path) -> bool:
@@ -123,7 +124,9 @@ def _file_carries_token(path: Path) -> bool:
 def gemini_auth_has_credential(creds_path: Path | None = None) -> bool:
     """Return whether ``agy`` has a usable API key or OAuth login.
 
-    First accepts a non-empty ambient ``GEMINI_API_KEY``. With *creds_path*
+    An explicit ``OMNIGENT_ANTIGRAVITY_AUTH_DIR`` selects only that file-backed
+    OAuth profile, without falling back to an ambient API key or another login.
+    Otherwise first accepts a non-empty ambient ``GEMINI_API_KEY``. With *creds_path*
     unset, checks every known platform location
     (:data:`GEMINI_OAUTH_CRED_PATHS`) and returns ``True`` if any carries a
     usable token — so a logged-in user is recognized on both macOS
@@ -149,6 +152,18 @@ def gemini_auth_has_credential(creds_path: Path | None = None) -> bool:
         API key, a token file on any platform, or a Keychain credential seen
         through the macOS CLI fallback. ``False`` when none is available.
     """
+    selected = os.environ.get(_AGY_AUTH_DIR_ENV, "").strip()
+    if creds_path is None and selected:
+        try:
+            auth_dir = Path(selected).expanduser()
+            if not auth_dir.is_absolute():
+                return False
+            return any(
+                _file_carries_token(auth_dir / rel)
+                for rel in ("oauth_creds.json", "antigravity-cli/antigravity-oauth-token")
+            )
+        except (OSError, RuntimeError):
+            return False
     api_key = os.environ.get(_GEMINI_API_KEY_ENV)
     if api_key is not None and api_key.strip():
         return True
