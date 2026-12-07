@@ -26,6 +26,7 @@ _logger = logging.getLogger(__name__)
 ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY = "omnigent.antigravity_native.bridge_id"
 ANTIGRAVITY_NATIVE_BRIDGE_DIR_ENV_VAR = "HARNESS_ANTIGRAVITY_NATIVE_BRIDGE_DIR"
 ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR = "HARNESS_ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID"
+ANTIGRAVITY_NATIVE_AUTH_DIR_ENV_VAR = "OMNIGENT_ANTIGRAVITY_AUTH_DIR"
 
 _STATE_FILE = "state.json"
 # Advertises the runner-owned tmux pane (socket + target) hosting agy, so the
@@ -543,6 +544,59 @@ def write_mcp_config(
     return path
 
 
+def _selected_agy_auth_dir() -> Path | None:
+    """Return the explicitly selected file-backed OAuth directory, if any."""
+    raw = os.environ.get(ANTIGRAVITY_NATIVE_AUTH_DIR_ENV_VAR, "").strip()
+    return Path(raw).expanduser() if raw else None
+
+
+def agy_oauth_env_unset() -> list[str]:
+    """Keep an explicit OAuth profile from inheriting an unrelated API key."""
+    return ["GEMINI_API_KEY", "OMNIGENT_GEMINI_API_KEY"] if _selected_agy_auth_dir() else []
+
+
+def _read_selected_agy_auth(source: Path) -> dict[Path, bytes]:
+    """Validate and read an explicit profile before changing session credentials."""
+    setting = ANTIGRAVITY_NATIVE_AUTH_DIR_ENV_VAR
+    if not source.is_absolute() or not source.is_dir():
+        raise RuntimeError(f"{setting} must name an existing absolute Gemini directory: {source}")
+    files: dict[Path, bytes] = {}
+    for rel in _AGY_SEED_FILES:
+        try:
+            files[rel] = (source / rel).read_bytes()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise RuntimeError(f"Cannot read {setting} profile file: {source / rel}") from exc
+    tokens = (Path("oauth_creds.json"), Path("antigravity-cli/antigravity-oauth-token"))
+    if not any(files.get(rel, b"").strip() for rel in tokens):
+        raise RuntimeError(
+            f"{setting} profile has no non-empty file-backed OAuth credential: {source}"
+        )
+    if any(rel in files and not files[rel].strip() for rel in tokens):
+        raise RuntimeError(f"{setting} profile contains an empty OAuth credential: {source}")
+    return files
+
+
+def _write_selected_agy_auth(iso_gemini: Path, files: dict[Path, bytes]) -> None:
+    """Copy only the selected account's markers, atomically and with private modes."""
+    for rel in _AGY_SEED_FILES:
+        dst = iso_gemini / rel
+        if rel not in files:
+            dst.unlink(missing_ok=True)
+            continue
+        dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f"{dst.name}.", dir=dst.parent)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(files[rel])
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, dst)
+        finally:
+            Path(tmp_name).unlink(missing_ok=True)
+
+
 def seed_isolated_agy_home(
     bridge_dir: Path,
     *,
@@ -559,6 +613,11 @@ def seed_isolated_agy_home(
     lands in this same isolated tree rather than the user's real ``~/.gemini``
     (the footgun this whole design avoids).
 
+    ``OMNIGENT_ANTIGRAVITY_AUTH_DIR`` selects another Gemini directory for the
+    credential and account markers only. A selected profile must contain a
+    readable file-backed OAuth credential; it never falls back to another account.
+    Plugins and skills still come from the real home directory.
+
     :param bridge_dir: Native Antigravity bridge directory.
     :param trusted_workspace: Optional workspace path to pre-trust inside the
         isolated agy settings file. This suppresses agy's unhookable first-run
@@ -569,21 +628,25 @@ def seed_isolated_agy_home(
         empty because ``HOME`` must stay real for platform auth.
     """
     real_home = Path.home()
+    selected = _selected_agy_auth_dir()
+    selected_files = _read_selected_agy_auth(selected) if selected is not None else None
     iso_gemini = agy_gemini_dir(bridge_dir)
     (iso_gemini / "antigravity-cli" / "cache").mkdir(mode=0o700, parents=True, exist_ok=True)
     (iso_gemini / _MCP_CONFIG_DIR).mkdir(mode=0o700, parents=True, exist_ok=True)
 
-    # Copy the auth token + installation id (best-effort: a missing token only
-    # means agy re-auths this session; the real files are never touched).
-    for rel in _AGY_SEED_FILES:
-        src = real_home / ".gemini" / rel
-        if not src.is_file():
-            continue
-        dst = iso_gemini / rel
-        dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with contextlib.suppress(OSError):
-            dst.write_bytes(src.read_bytes())
-            os.chmod(dst, 0o600)
+    if selected_files is not None:
+        _write_selected_agy_auth(iso_gemini, selected_files)
+    else:
+        # The default login remains best-effort, allowing agy's own login flow.
+        for rel in _AGY_SEED_FILES:
+            src = real_home / ".gemini" / rel
+            if not src.is_file():
+                continue
+            dst = iso_gemini / rel
+            dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with contextlib.suppress(OSError):
+                dst.write_bytes(src.read_bytes())
+                os.chmod(dst, 0o600)
 
     # Seed the onboarding-complete marker so the first-run wizard never blocks a
     # headless launch (same state ``ensure_agy_onboarding_complete`` writes).
@@ -706,9 +769,9 @@ def ensure_agy_feedback_survey_disabled(home: Path) -> None:
     the survey itself would be brittle to agy wording changes).
 
     Merge-only + idempotent: existing keys (``model``, ``trustedWorkspaces``,
-    ``enableTelemetry``, …) are preserved. When ``GEMINI_API_KEY`` is present,
-    ``modelProvider`` is set to ``"gemini"``; when the key disappears that
-    bridge-owned value is removed so OAuth can take over on resume. A malformed
+    ``enableTelemetry``, …) are preserved. When ``GEMINI_API_KEY`` is present
+    and no OAuth profile is selected, ``modelProvider`` is set to ``"gemini"``;
+    otherwise that bridge-owned value is removed so OAuth can take over. A malformed
     / non-object file is left UNTOUCHED rather than clobbered. Best-effort — a
     read/write failure is logged and the launch proceeds.
 
@@ -765,7 +828,7 @@ def ensure_agy_feedback_survey_disabled(home: Path) -> None:
             return
         data = loaded
     desired: dict[str, object] = {_AGY_FEEDBACK_SURVEY_SETTING: False}
-    if (os.environ.get("GEMINI_API_KEY") or "").strip():
+    if _selected_agy_auth_dir() is None and (os.environ.get("GEMINI_API_KEY") or "").strip():
         desired[_AGY_MODEL_PROVIDER_SETTING] = "gemini"
     provider_removed = False
     current_provider = data.get(_AGY_MODEL_PROVIDER_SETTING)

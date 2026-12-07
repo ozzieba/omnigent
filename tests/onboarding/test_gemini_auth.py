@@ -41,12 +41,36 @@ def _isolate_detection(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     :returns: None.
     """
     home = tmp_path / "gemini-home"
+    monkeypatch.delenv("OMNIGENT_ANTIGRAVITY_AUTH_DIR", raising=False)
     monkeypatch.setattr(
         ga,
         "GEMINI_OAUTH_CRED_PATHS",
         (home / "oauth_creds.json", home / "antigravity-cli" / "antigravity-oauth-token"),
     )
     monkeypatch.setattr(harness_install, "harness_cli_logged_in", lambda key: False)
+
+
+def test_selected_profile_detected_without_default_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    auth_dir = tmp_path / "second-account" / ".gemini"
+    _write(
+        auth_dir / "antigravity-cli" / "antigravity-oauth-token",
+        {"token": {"refresh_token": "selected-profile-refresh"}},
+    )
+    monkeypatch.setenv("OMNIGENT_ANTIGRAVITY_AUTH_DIR", str(auth_dir))
+    assert ga.gemini_auth_has_credential() is True
+
+
+def test_missing_selected_profile_does_not_use_other_login_or_api_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write(ga.GEMINI_OAUTH_CRED_PATHS[0], {"access_token": "default-account"})
+    monkeypatch.setenv("GEMINI_API_KEY", "other-harness-key")
+    monkeypatch.setenv("OMNIGENT_ANTIGRAVITY_AUTH_DIR", str(tmp_path / "missing-profile"))
+    monkeypatch.setattr(ga.sys, "platform", "darwin")
+    monkeypatch.setattr(harness_install, "harness_cli_logged_in", lambda key: True)
+    assert ga.gemini_auth_has_credential() is False
 
 
 def test_macos_oauth_creds_format_detected(tmp_path: Path) -> None:
