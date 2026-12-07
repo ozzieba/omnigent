@@ -30,6 +30,11 @@ _LSOF_TWO_PORTS = (
 _CONVERSATION_ID = "90468e33-38c3-4e48-ae9f-03c843196227"
 
 
+@pytest.fixture(autouse=True)
+def _isolated_rpc_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(rpc, "_RPC_CSRF_CREDENTIALS", {})
+
+
 # ---------------------------------------------------------------------------
 # _parse_loopback_listen_ports
 # ---------------------------------------------------------------------------
@@ -2219,3 +2224,212 @@ def test_pid_listen_ports_empty_when_neither_source_attributes(
     monkeypatch.setattr(rpc.psutil, "Process", _Proc)
     monkeypatch.setattr(rpc, "_run_lsof_listen_ports", lambda _pid: "")
     assert rpc._pid_listen_ports(72753) == []
+
+
+# ---------------------------------------------------------------------------
+# Native server CSRF credentials
+# ---------------------------------------------------------------------------
+
+
+class _CsrfProcess:
+    def __init__(self, pid: int, token: str = "test-only-csrf-token") -> None:
+        self.pid = pid
+        self.env = {"ANTIGRAVITY_SERVER_CSRF_TOKEN": token}
+        self.started = 100.0
+        self.running = True
+        self.reads = 0
+
+    def create_time(self) -> float:
+        return self.started
+
+    def is_running(self) -> bool:
+        return self.running
+
+    def environ(self) -> dict[str, str]:
+        self.reads += 1
+        return self.env
+
+
+def _csrf_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[_CsrfProcess, dict[int, list[int]]]:
+    owner = _CsrfProcess(70)
+    listeners = {owner.pid: [52548, 52549]}
+    monkeypatch.setattr(rpc.psutil, "Process", {owner.pid: owner}.__getitem__)
+    monkeypatch.setattr(rpc, "_pid_listen_ports", lambda pid: listeners.get(pid, []))
+    monkeypatch.setattr(rpc, "_same_network_namespace", lambda pid: True)
+    return owner, listeners
+
+
+def test_csrf_discovery_authenticates_before_any_tool_exists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner, _ = _csrf_process(monkeypatch)
+    monkeypatch.setenv("ANTIGRAVITY_SERVER_CSRF_TOKEN", "foreign-ambient-token")
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        assert request.headers["X-Codeium-Csrf-Token"] == "test-only-csrf-token"
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(handler))
+    assert rpc.discover_language_server_port(owner.pid) == 52548
+    assert len(seen) == 1
+    assert owner.reads == 1
+    assert "test-only-csrf-token" not in repr(rpc._RPC_CSRF_CREDENTIALS)
+    assert rpc.discover_language_server_port(owner.pid) == 52548
+    assert owner.reads == 1
+
+
+def test_csrf_candidate_scan_preserves_separate_process_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner, listeners = _csrf_process(monkeypatch)
+    second = _CsrfProcess(80, "second-process-token")
+    listeners[second.pid] = [60000]
+    monkeypatch.setattr(rpc.psutil, "Process", {owner.pid: owner, second.pid: second}.__getitem__)
+    monkeypatch.setattr(rpc, "_list_agy_pids", lambda: [owner.pid, second.pid])
+    seen: list[tuple[int | None, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.port, request.headers["X-Codeium-Csrf-Token"]))
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(handler))
+    assert rpc._candidate_agy_rpc_ports() == [52548, 52549, 60000]
+    assert seen == [
+        (52548, "test-only-csrf-token"),
+        (52549, "test-only-csrf-token"),
+        (60000, "second-process-token"),
+    ]
+    assert "X-Codeium-Csrf-Token" not in rpc._rpc_headers(61000)
+
+
+@pytest.mark.parametrize("token", ["", "token\r\nOther: header", "x" * 4097, "nonascii-\u00e9"])
+def test_csrf_rejects_malformed_server_tokens(monkeypatch: pytest.MonkeyPatch, token: str) -> None:
+    owner, listeners = _csrf_process(monkeypatch)
+    owner.env["ANTIGRAVITY_SERVER_CSRF_TOKEN"] = token
+    rpc._remember_rpc_csrf_credential(owner.pid, listeners[owner.pid])
+    assert not rpc._RPC_CSRF_CREDENTIALS
+
+
+def test_csrf_refuses_foreign_network_namespace(monkeypatch: pytest.MonkeyPatch) -> None:
+    owner, listeners = _csrf_process(monkeypatch)
+    monkeypatch.setattr(rpc, "_same_network_namespace", lambda pid: False)
+    rpc._remember_rpc_csrf_credential(owner.pid, listeners[owner.pid])
+    assert owner.reads == 0
+    assert not rpc._RPC_CSRF_CREDENTIALS
+
+
+@pytest.mark.parametrize("change", ["pid-reused", "port-recycled", "owner-exited", "namespace"])
+def test_csrf_never_sends_cached_token_after_endpoint_ownership_changes(
+    monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    owner, listeners = _csrf_process(monkeypatch)
+    rpc._remember_rpc_csrf_credential(owner.pid, listeners[owner.pid])
+    if change == "pid-reused":
+        owner.started += 1
+    elif change == "port-recycled":
+        listeners[owner.pid] = []
+    elif change == "owner-exited":
+        owner.running = False
+    else:
+        monkeypatch.setattr(rpc, "_same_network_namespace", lambda pid: False)
+    seen: list[httpx.Request] = []
+    monkeypatch.setattr(
+        rpc,
+        "_HTTP_TRANSPORT",
+        httpx.MockTransport(lambda request: seen.append(request) or httpx.Response(200, json={})),
+    )
+    with pytest.raises(httpx.ConnectError, match="ownership changed"):
+        rpc.get_trajectory_steps(52548, _CONVERSATION_ID)
+    assert not seen
+
+
+def test_csrf_is_sent_on_all_unary_rpc_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    owner, listeners = _csrf_process(monkeypatch)
+    rpc._remember_rpc_csrf_credential(owner.pid, listeners[owner.pid])
+    methods: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["X-Codeium-Csrf-Token"] == "test-only-csrf-token"
+        methods.append(request.url.path.rsplit("/", 1)[-1])
+        return httpx.Response(
+            200,
+            json={"metadata": {"rootConversationId": _CONVERSATION_ID}, "steps": []},
+        )
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(handler))
+    assert rpc._heartbeat_ok(52548)
+    assert rpc._conversation_matches(52548, _CONVERSATION_ID)
+    assert rpc.get_trajectory_steps(52548, _CONVERSATION_ID) == []
+    assert rpc.cancel_cascade_steps(52548, _CONVERSATION_ID)
+    rpc.start_cascade(52548, _CONVERSATION_ID)
+    rpc.get_available_models(52548)
+    rpc.get_all_cascade_trajectories(52548)
+    assert methods == [
+        "Heartbeat",
+        "GetConversationMetadata",
+        "GetCascadeTrajectorySteps",
+        "CancelCascadeSteps",
+        "StartCascade",
+        "GetAvailableModels",
+        "GetAllCascadeTrajectories",
+    ]
+
+
+async def test_csrf_is_sent_on_streamed_rpc(monkeypatch: pytest.MonkeyPatch) -> None:
+    owner, listeners = _csrf_process(monkeypatch)
+    rpc._remember_rpc_csrf_credential(owner.pid, listeners[owner.pid])
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["X-Codeium-Csrf-Token"] == "test-only-csrf-token"
+        assert request.headers["Content-Type"] == "application/connect+json"
+        return httpx.Response(200, stream=_ByteChunks([_frame(0x02, b"")]))
+
+    monkeypatch.setattr(rpc, "_ASYNC_HTTP_TRANSPORT", httpx.MockTransport(handler))
+    assert await _collect(52548, _CONVERSATION_ID) == []
+
+
+def test_rpc_clients_ignore_proxy_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.invalid:8080")
+    with rpc._sync_client(1) as client:
+        assert not client._trust_env
+        assert not client._mounts
+    client = rpc._async_client(1)
+    assert not client._trust_env
+    assert not client._mounts
+
+
+def test_csrf_new_legacy_owner_does_not_inherit_recycled_port_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner, listeners = _csrf_process(monkeypatch)
+    rpc._remember_rpc_csrf_credential(owner.pid, listeners[owner.pid])
+    owner.started += 1
+    owner.env.clear()
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        assert "X-Codeium-Csrf-Token" not in request.headers
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(handler))
+    assert rpc.discover_language_server_port(owner.pid) == 52548
+    assert len(seen) == 1
+    assert not rpc._RPC_CSRF_CREDENTIALS
+
+
+def test_csrf_denied_process_environment_does_not_abort_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner, listeners = _csrf_process(monkeypatch)
+
+    def denied() -> dict[str, str]:
+        raise rpc.psutil.AccessDenied(owner.pid)
+
+    monkeypatch.setattr(owner, "environ", denied)
+    rpc._remember_rpc_csrf_credential(owner.pid, listeners[owner.pid])
+    assert not rpc._RPC_CSRF_CREDENTIALS

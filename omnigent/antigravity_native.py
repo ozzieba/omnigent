@@ -97,6 +97,7 @@ from omnigent.antigravity_native_bridge import (
     agy_gemini_dir,
     agy_home_dir,
     bridge_dir_for_bridge_id,
+    build_agy_rpc_env,
     clear_bridge_state,
     ensure_agy_feedback_survey_disabled,
     is_placeholder_conversation_id,
@@ -1011,6 +1012,7 @@ async def _launch_and_record(
             bridge_dir,
             trusted_workspace=Path.cwd().resolve(),
         ),
+        **build_agy_rpc_env(),
     }
     # agy's feedback survey shares its "esc to cancel" footer with the running-turn
     # marker, so a web turn injected into this CLI-launched session while the survey

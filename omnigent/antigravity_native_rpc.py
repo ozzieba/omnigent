@@ -61,6 +61,7 @@ import os
 import struct
 import subprocess
 from collections.abc import AsyncIterator, Iterable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlparse
@@ -160,6 +161,94 @@ _MAX_FALLBACK_PROBE_PORTS = 32
 _MAX_LOGGED_AMBIGUOUS_IDS = 10
 
 
+@dataclass(frozen=True)
+class _RpcCsrfCredential:
+    """An in-memory credential bound to one live agy process, never a host default."""
+
+    pid: int
+    created_at: float
+    token: str = field(repr=False)
+
+
+_RPC_CSRF_CREDENTIALS: dict[int, _RpcCsrfCredential] = {}
+
+
+def _same_network_namespace(pid: int) -> bool:
+    """Do not send a container's exported credential to the host's loopback port."""
+    if not psutil.LINUX:
+        return True
+    try:
+        return os.readlink(f"{_PROC_FS}/{pid}/ns/net") == os.readlink(f"{_PROC_FS}/self/ns/net")
+    except OSError:
+        return False
+
+
+def _remember_rpc_csrf_credential(pid: int, ports: list[int]) -> None:
+    """Read the launch credential only from the agy that owns these listeners.
+
+    Omnigent gives each native terminal a fresh ANTIGRAVITY_SERVER_CSRF_TOKEN.
+    This is agy's intended server credential input, verified on 1.5.25; unlike
+    the internally generated token, it is available before any model or tool
+    runs. Never accept an ambient host token, search unrelated tool environments,
+    or send a credential to a listener that cannot be attributed to this agy.
+    """
+    if not ports or not _same_network_namespace(pid):
+        return
+    try:
+        owner = psutil.Process(pid)
+        created_at = owner.create_time()
+        for port in ports:
+            cached = _RPC_CSRF_CREDENTIALS.get(port)
+            if cached is not None and (cached.pid != pid or cached.created_at != created_at):
+                # A newly attributed owner can be a legacy tokenless agy. Never
+                # carry the previous process's credential into its discovery.
+                del _RPC_CSRF_CREDENTIALS[port]
+        if all(
+            (cached := _RPC_CSRF_CREDENTIALS.get(port)) is not None
+            and cached.pid == pid
+            and cached.created_at == created_at
+            for port in ports
+        ):
+            return
+        token = owner.environ().get("ANTIGRAVITY_SERVER_CSRF_TOKEN", "")
+        if (
+            not token
+            or len(token) > 4096
+            or any(ord(char) < 33 or ord(char) > 126 for char in token)
+            or not owner.is_running()
+            or owner.create_time() != created_at
+        ):
+            return
+    except (psutil.Error, OSError):
+        return
+    credential = _RpcCsrfCredential(pid, created_at, token)
+    for port in ports:
+        _RPC_CSRF_CREDENTIALS[port] = credential
+
+
+def _rpc_headers(port: int, content_type: str = "application/json") -> dict[str, str]:
+    """Attach a token only while its issuing agy still owns this loopback port."""
+    headers = {"Content-Type": content_type}
+    credential = _RPC_CSRF_CREDENTIALS.get(port)
+    if credential is None:
+        return headers  # Older agy releases do not require a CSRF credential.
+    try:
+        owner = psutil.Process(credential.pid)
+        valid = (
+            owner.create_time() == credential.created_at
+            and _same_network_namespace(credential.pid)
+            and port in _pid_listen_ports(credential.pid)
+            and owner.is_running()
+        )
+    except (psutil.Error, OSError):
+        valid = False
+    if not valid:
+        # Do not fall through to a tokenless control request on a recycled port.
+        raise httpx.ConnectError("agy RPC endpoint ownership changed; rediscovery required")
+    headers["X-Codeium-Csrf-Token"] = credential.token
+    return headers
+
+
 def _assert_loopback_url(url: str) -> None:
     """
     Refuse any connect-RPC URL whose host is not loopback.
@@ -224,7 +313,7 @@ def _sync_client(timeout: float) -> httpx.Client:
     :returns: An ``httpx.Client`` with cert verification disabled (loopback,
         self-signed) and the test transport when one is installed.
     """
-    return httpx.Client(verify=False, timeout=timeout, transport=_HTTP_TRANSPORT)
+    return httpx.Client(verify=False, timeout=timeout, transport=_HTTP_TRANSPORT, trust_env=False)
 
 
 def _async_client(timeout: httpx.Timeout | float) -> httpx.AsyncClient:
@@ -245,7 +334,9 @@ def _async_client(timeout: httpx.Timeout | float) -> httpx.AsyncClient:
     :returns: An ``httpx.AsyncClient`` with cert verification disabled
         (loopback, self-signed) and the test transport when one is installed.
     """
-    return httpx.AsyncClient(verify=False, timeout=timeout, transport=_ASYNC_HTTP_TRANSPORT)
+    return httpx.AsyncClient(
+        verify=False, timeout=timeout, transport=_ASYNC_HTTP_TRANSPORT, trust_env=False
+    )
 
 
 def _run_lsof_listen_ports(pid: int) -> str:
@@ -425,7 +516,7 @@ def _heartbeat_ok(port: int) -> bool:
         with _sync_client(_PROBE_TIMEOUT_S) as client:
             response = client.post(
                 url,
-                headers={"Content-Type": "application/json"},
+                headers=_rpc_headers(port),
                 content=b"{}",
             )
     except httpx.HTTPError:
@@ -463,7 +554,7 @@ def _conversation_matches(port: int, conversation_id: str) -> bool:
         with _sync_client(_PROBE_TIMEOUT_S) as client:
             response = client.post(
                 url,
-                headers={"Content-Type": "application/json"},
+                headers=_rpc_headers(port),
                 content=json.dumps({"conversationId": conversation_id}).encode("utf-8"),
             )
     except httpx.HTTPError:
@@ -506,7 +597,7 @@ def get_trajectory_steps(port: int, cascade_id: str) -> list[dict[str, object]]:
     with _sync_client(_RPC_CALL_TIMEOUT_S) as client:
         response = client.post(
             url,
-            headers={"Content-Type": "application/json"},
+            headers=_rpc_headers(port),
             content=json.dumps({"cascadeId": cascade_id}).encode("utf-8"),
         )
     # Raises httpx.HTTPStatusError (subclass of httpx.HTTPError) on non-2xx so
@@ -537,7 +628,7 @@ def cancel_cascade_steps(port: int, cascade_id: str) -> bool:
         with _sync_client(_RPC_CALL_TIMEOUT_S) as client:
             response = client.post(
                 url,
-                headers={"Content-Type": "application/json"},
+                headers=_rpc_headers(port),
                 content=json.dumps({"cascadeId": cascade_id}).encode("utf-8"),
             )
     except Exception:  # deliberate fail-open: ssl.SSLError etc. outside httpx hierarchy
@@ -584,7 +675,7 @@ def _post_rpc_raising(port: int, method: str, body: dict[str, object]) -> None:
         with _sync_client(_RPC_CALL_TIMEOUT_S) as client:
             response = client.post(
                 url,
-                headers={"Content-Type": "application/json"},
+                headers=_rpc_headers(port),
                 content=json.dumps(body).encode("utf-8"),
             )
     except httpx.HTTPError as e:
@@ -783,7 +874,7 @@ def get_available_models(port: int) -> dict[str, object]:
     with _sync_client(_RPC_CALL_TIMEOUT_S) as client:
         response = client.post(
             url,
-            headers={"Content-Type": "application/json"},
+            headers=_rpc_headers(port),
             content=b"{}",
         )
     # Raises httpx.HTTPStatusError (subclass of httpx.HTTPError) on non-2xx so
@@ -856,7 +947,7 @@ def get_all_cascade_trajectories(port: int) -> dict[str, object]:
     with _sync_client(_RPC_CALL_TIMEOUT_S) as client:
         response = client.post(
             url,
-            headers={"Content-Type": "application/json"},
+            headers=_rpc_headers(port),
             content=b"{}",
         )
     # Raises httpx.HTTPStatusError (subclass of httpx.HTTPError) on non-2xx so
@@ -979,7 +1070,7 @@ async def stream_agent_state_updates(
         client.stream(
             "POST",
             url,
-            headers={"Content-Type": "application/connect+json"},
+            headers=_rpc_headers(port, "application/connect+json"),
             content=body,
         ) as response,
     ):
@@ -1113,6 +1204,7 @@ def discover_language_server_port(pid: int) -> int | None:
         or has not finished binding).
     """
     ports = _pid_listen_ports(pid)
+    _remember_rpc_csrf_credential(pid, ports)
     for port in ports:
         if _heartbeat_ok(port):
             _logger.debug("agy connect-RPC port resolved: pid=%s port=%s", pid, port)
@@ -1511,7 +1603,9 @@ def _candidate_agy_rpc_ports() -> list[int]:
     agy_pids = _list_agy_pids()
     ports: set[int] = set()
     for pid in agy_pids:
-        ports.update(_pid_listen_ports(pid))
+        pid_ports = _pid_listen_ports(pid)
+        _remember_rpc_csrf_credential(pid, pid_ports)
+        ports.update(pid_ports)
     if agy_pids and not ports:
         loopback = _list_loopback_listen_ports()
         if len(loopback) > _MAX_FALLBACK_PROBE_PORTS:
