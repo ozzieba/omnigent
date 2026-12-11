@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 from collections.abc import Callable
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi import FastAPI
@@ -540,6 +541,139 @@ def test_runner_resource_attach_without_registry_closes_4404() -> None:
             ws.receive_bytes()
 
     assert exc_info.value.code == 4404
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+@pytest.mark.parametrize("role", [OMNIGENT_REPL_TERMINAL_ROLE, QWEN_NATIVE_TERMINAL_ROLE])
+@pytest.mark.parametrize("state", ["missing", "stopped", "stale"])
+def test_existing_attach_never_recreates_terminal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    read_only: bool,
+    role: str,
+    state: str,
+) -> None:
+    """Existing-only attach must not recover even a recoverable native resource."""
+    registry = TerminalRegistry()
+    name = "tui" if role == OMNIGENT_REPL_TERMINAL_ROLE else "qwen"
+    terminal_id = f"terminal_{name}_main"
+    instance = _make_running_instance(name, "main", tmp_path)
+    instance.is_alive = AsyncMock(return_value=False)  # type: ignore[method-assign]
+    instance.running = state != "stopped"
+    if state != "missing":
+        _seed_registry(registry, "conv_abc", instance)
+    resources = SessionResourceRegistry(terminal_registry=registry)
+    resources._terminal_roles[("conv_abc", terminal_id)] = role
+    recreate_repl = AsyncMock()
+    recreate_qwen = AsyncMock()
+    close_terminal = AsyncMock()
+    bridge = AsyncMock()
+    monkeypatch.setattr("omnigent.runner.app._auto_create_repl_terminal", recreate_repl)
+    monkeypatch.setattr("omnigent.runner.app._auto_create_qwen_terminal", recreate_qwen)
+    monkeypatch.setattr(registry, "close", close_terminal)
+    monkeypatch.setattr("omnigent.runner.app.bridge_tmux_control_to_websocket", bridge)
+    app = create_runner_app(
+        terminal_registry=registry,
+        resource_registry=resources,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    with TestClient(app).websocket_connect(
+        f"/v1/sessions/conv_abc/resources/terminals/{terminal_id}/attach-existing"
+        f"?read_only={str(read_only).lower()}"
+    ) as ws:
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_bytes()
+
+    assert closed.value.code == 4404
+    recreate_repl.assert_not_called()
+    recreate_qwen.assert_not_called()
+    close_terminal.assert_not_called()
+    bridge.assert_not_called()
+    assert registry.get("conv_abc", name, "main") is (None if state == "missing" else instance)
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_existing_attach_live_terminal_has_no_cost_popup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_only: bool
+) -> None:
+    """A live pane is bridged without scheduling native popup recovery."""
+    registry = TerminalRegistry()
+    instance = _make_running_instance("bash", "s1", tmp_path)
+    _seed_registry(registry, "conv_abc", instance)
+    popup_tasks = Mock(spec=set)
+    monkeypatch.setattr("omnigent.runner.app._COST_POPUP_REPOP_TASKS", popup_tasks)
+    calls: list[tuple[str, str, bool]] = []
+    _patch_control_attach(monkeypatch, lambda *args: calls.append(args))
+    app = create_runner_app(
+        terminal_registry=registry,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(RuntimeError, match="bridge stopped"):
+        with TestClient(app).websocket_connect(
+            "/v1/sessions/conv_abc/resources/terminals/terminal_bash_s1/attach-existing"
+            f"?read_only={str(read_only).lower()}"
+        ):
+            pass
+
+    assert calls == [(str(instance.socket_path), instance.tmux_target, read_only)]
+    popup_tasks.add.assert_not_called()
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_existing_attach_refuses_deferred_start_without_attaching(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_only: bool
+) -> None:
+    """Attaching cannot release the tmux client-attached native-start hook."""
+    registry = TerminalRegistry()
+    instance = _make_running_instance("tui", "main", tmp_path)
+    instance.tmux_start_on_attach = True
+    _seed_registry(registry, "conv_abc", instance)
+    bridge = AsyncMock()
+    monkeypatch.setattr("omnigent.runner.app.bridge_tmux_control_to_websocket", bridge)
+    app = create_runner_app(
+        terminal_registry=registry,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/conv_abc/resources/terminals/terminal_tui_main/attach-existing"
+        f"?read_only={str(read_only).lower()}"
+    ) as ws:
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_bytes()
+
+    assert closed.value.code == 4404
+    assert closed.value.reason == "terminal requires interactive attachment"
+    bridge.assert_not_called()
+    assert registry.get("conv_abc", "tui", "main") is instance
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_existing_attach_read_only_does_not_stamp_interaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_only: bool
+) -> None:
+    """Observation leaves native idle bookkeeping alone; owner input retains it."""
+    registry = TerminalRegistry()
+    instance = _make_running_instance("bash", "s1", tmp_path)
+    _seed_registry(registry, "conv_abc", instance)
+    bridge = AsyncMock()
+    monkeypatch.setattr("omnigent.runner.app.bridge_tmux_control_to_websocket", bridge)
+    app = create_runner_app(
+        terminal_registry=registry,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/conv_abc/resources/terminals/terminal_bash_s1/attach-existing"
+        f"?read_only={str(read_only).lower()}"
+    ):
+        pass
+
+    assert bridge.await_count == 1
+    callback = bridge.call_args.kwargs["on_client_interaction"]
+    assert callback == (None if read_only else instance.note_client_interaction)
 
 
 # ── Loopback direct-attach listener (runner/direct_attach.py) ─────────

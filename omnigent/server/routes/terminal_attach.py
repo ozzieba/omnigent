@@ -1,10 +1,14 @@
 """WebSocket endpoint exposing an agent's live terminals to the browser.
 
-This module hosts the resource-addressed terminal-attach route:
+This module hosts the resource-addressed terminal-attach routes:
 
 - ``WS /sessions/{session_id}/resources/terminals/{terminal_id}/attach``
   - open a bidirectional bridge between a browser xterm.js client
   and the runner-side tmux session named by ``terminal_id``.
+- ``WS /sessions/{session_id}/resources/terminals/{terminal_id}/attach-existing``
+  - attach only to a live terminal without runner recovery or cost-popup
+  replay. Deferred-start terminals are refused because attaching would start
+  their native process. This path never falls back to the ordinary attach route.
 
 Runner-aware execution
 ----------------------
@@ -133,6 +137,29 @@ def create_terminal_attach_router(
         terminal_id: str,
         read_only: bool = Query(default=False),
     ) -> None:
+        await _attach_terminal_by_resource_id(
+            websocket, session_id, terminal_id, read_only, existing_only=False
+        )
+
+    @router.websocket("/sessions/{session_id}/resources/terminals/{terminal_id}/attach-existing")
+    async def attach_existing_terminal_by_resource_id(
+        websocket: WebSocket,
+        session_id: str,
+        terminal_id: str,
+        read_only: bool = Query(default=False),
+    ) -> None:
+        await _attach_terminal_by_resource_id(
+            websocket, session_id, terminal_id, read_only, existing_only=True
+        )
+
+    async def _attach_terminal_by_resource_id(
+        websocket: WebSocket,
+        session_id: str,
+        terminal_id: str,
+        read_only: bool,
+        *,
+        existing_only: bool,
+    ) -> None:
         """
         Attach to a terminal by resource id via WebSocket.
 
@@ -145,6 +172,7 @@ def create_terminal_attach_router(
         :param terminal_id: Opaque terminal resource id,
             e.g. ``"terminal_bash_s1"``.
         :param read_only: Prevent terminal input when ``True``.
+        :param existing_only: Refuse recovery and deferred-start terminals.
         """
         from omnigent.entities.session_resources import (
             resolve_terminal_entry_by_resource_id,
@@ -165,8 +193,9 @@ def create_terminal_attach_router(
             from urllib.parse import urlencode
 
             qs = urlencode({"read_only": "true" if read_only else "false"})
+            endpoint = "attach-existing" if existing_only else "attach"
             runner_path = (
-                f"/v1/sessions/{session_id}/resources/terminals/{terminal_id}/attach?{qs}"
+                f"/v1/sessions/{session_id}/resources/terminals/{terminal_id}/{endpoint}?{qs}"
             )
             try:
                 runner_cm = ws_factory(runner_path)
@@ -238,6 +267,13 @@ def create_terminal_attach_router(
             await websocket.close(
                 code=_WS_CLOSE_TERMINAL_NOT_FOUND,
                 reason="terminal resource not found or not running",
+            )
+            return
+
+        if existing_only and entry.instance.tmux_start_on_attach:
+            await websocket.close(
+                code=_WS_CLOSE_TERMINAL_NOT_FOUND,
+                reason="terminal requires interactive attachment",
             )
             return
 
