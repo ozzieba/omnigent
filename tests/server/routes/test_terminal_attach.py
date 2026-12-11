@@ -335,7 +335,15 @@ class _FakeRunnerWSFactory:
         return _CM(self._conn)
 
 
-async def test_attach_terminal_rejects_unauthorized_user_before_runner_proxy() -> None:
+@pytest.fixture(params=["attach", "attach-existing"])
+def attach_endpoint(request: pytest.FixtureRequest) -> str:
+    """Both resource routes retain the same permission and frame boundaries."""
+    return request.param
+
+
+async def test_attach_terminal_rejects_unauthorized_user_before_runner_proxy(
+    attach_endpoint: str,
+) -> None:
     """A user without session access cannot attach to another user's terminal."""
     conv_store = _StubConversationStore()
     conv_store.add("conv_alice")
@@ -355,7 +363,7 @@ async def test_attach_terminal_rejects_unauthorized_user_before_runner_proxy() -
 
     with pytest.raises(WebSocketDisconnect) as exc_info:
         with TestClient(app).websocket_connect(
-            "/v1/sessions/conv_alice/resources/terminals/terminal_bash_s1/attach",
+            f"/v1/sessions/conv_alice/resources/terminals/terminal_bash_s1/{attach_endpoint}",
             headers={"X-Forwarded-Email": "bob@example.com"},
         ):
             pass
@@ -364,7 +372,9 @@ async def test_attach_terminal_rejects_unauthorized_user_before_runner_proxy() -
     assert factory.calls == []
 
 
-async def test_attach_terminal_rejects_missing_identity_before_runner_proxy() -> None:
+async def test_attach_terminal_rejects_missing_identity_before_runner_proxy(
+    attach_endpoint: str,
+) -> None:
     """Multi-user WebSocket attach requires an authenticated identity."""
     conv_store = _StubConversationStore()
     conv_store.add("conv_alice")
@@ -384,7 +394,7 @@ async def test_attach_terminal_rejects_missing_identity_before_runner_proxy() ->
 
     with pytest.raises(WebSocketDisconnect) as exc_info:
         with TestClient(app).websocket_connect(
-            "/v1/sessions/conv_alice/resources/terminals/terminal_bash_s1/attach",
+            f"/v1/sessions/conv_alice/resources/terminals/terminal_bash_s1/{attach_endpoint}",
         ):
             pass
 
@@ -392,7 +402,7 @@ async def test_attach_terminal_rejects_missing_identity_before_runner_proxy() ->
     assert factory.calls == []
 
 
-async def test_attach_terminal_allows_owner_for_interactive_proxy() -> None:
+async def test_attach_terminal_allows_owner_for_interactive_proxy(attach_endpoint: str) -> None:
     """The session owner may open an interactive (write) terminal attach."""
     conv_store = _StubConversationStore()
     conv_store.add("conv_alice")
@@ -412,7 +422,7 @@ async def test_attach_terminal_allows_owner_for_interactive_proxy() -> None:
     set_runner_ws_factory(factory)
 
     with TestClient(app).websocket_connect(
-        "/v1/sessions/conv_alice/resources/terminals/terminal_bash_s1/attach",
+        f"/v1/sessions/conv_alice/resources/terminals/terminal_bash_s1/{attach_endpoint}",
         headers={"X-Forwarded-Email": "alice@example.com"},
     ) as ws:
         ws.send_bytes(b"whoami\n")
@@ -420,12 +430,14 @@ async def test_attach_terminal_allows_owner_for_interactive_proxy() -> None:
             ws.receive_bytes()
 
     assert factory.calls == [
-        "/v1/sessions/conv_alice/resources/terminals/terminal_bash_s1/attach?read_only=false"
+        f"/v1/sessions/conv_alice/resources/terminals/terminal_bash_s1/{attach_endpoint}?read_only=false"
     ]
     assert b"whoami\n" in conn.received
 
 
-async def test_attach_terminal_edit_grant_denied_write_allowed_read_only() -> None:
+async def test_attach_terminal_edit_grant_denied_write_allowed_read_only(
+    attach_endpoint: str,
+) -> None:
     """A non-owner edit collaborator cannot type but may observe.
 
     A terminal is a single shared PTY whose keystrokes carry no
@@ -455,7 +467,7 @@ async def test_attach_terminal_edit_grant_denied_write_allowed_read_only() -> No
     set_runner_ws_factory(interactive_factory)
     with pytest.raises(WebSocketDisconnect) as exc_info:
         with TestClient(app).websocket_connect(
-            "/v1/sessions/conv_alice/resources/terminals/terminal_bash_s1/attach",
+            f"/v1/sessions/conv_alice/resources/terminals/terminal_bash_s1/{attach_endpoint}",
             headers={"X-Forwarded-Email": "bob@example.com"},
         ):
             pass
@@ -466,18 +478,20 @@ async def test_attach_terminal_edit_grant_denied_write_allowed_read_only() -> No
     readonly_factory = _FakeRunnerWSFactory(readonly_conn)
     set_runner_ws_factory(readonly_factory)
     with TestClient(app).websocket_connect(
-        "/v1/sessions/conv_alice/resources/terminals/terminal_bash_s1/attach?read_only=true",
+        f"/v1/sessions/conv_alice/resources/terminals/terminal_bash_s1/{attach_endpoint}?read_only=true",
         headers={"X-Forwarded-Email": "bob@example.com"},
     ) as ws:
         assert ws.receive_bytes() == b"output"
         with pytest.raises(WebSocketDisconnect):
             ws.receive_bytes()
     assert readonly_factory.calls == [
-        "/v1/sessions/conv_alice/resources/terminals/terminal_bash_s1/attach?read_only=true"
+        f"/v1/sessions/conv_alice/resources/terminals/terminal_bash_s1/{attach_endpoint}?read_only=true"
     ]
 
 
-async def test_attach_terminal_read_grant_only_allows_read_only_proxy() -> None:
+async def test_attach_terminal_read_grant_only_allows_read_only_proxy(
+    attach_endpoint: str,
+) -> None:
     """Read-level users may observe read-only terminals but cannot type."""
     conv_store = _StubConversationStore()
     conv_store.add("conv_alice")
@@ -497,7 +511,7 @@ async def test_attach_terminal_read_grant_only_allows_read_only_proxy() -> None:
     readonly_factory = _FakeRunnerWSFactory(readonly_conn)
     set_runner_ws_factory(readonly_factory)
     with TestClient(app).websocket_connect(
-        "/v1/sessions/conv_alice/resources/terminals/terminal_bash_s1/attach?read_only=true",
+        f"/v1/sessions/conv_alice/resources/terminals/terminal_bash_s1/{attach_endpoint}?read_only=true",
         headers={"X-Forwarded-Email": "viewer@example.com"},
     ) as ws:
         assert ws.receive_bytes() == b"output"
@@ -505,14 +519,14 @@ async def test_attach_terminal_read_grant_only_allows_read_only_proxy() -> None:
             ws.receive_bytes()
 
     assert readonly_factory.calls == [
-        "/v1/sessions/conv_alice/resources/terminals/terminal_bash_s1/attach?read_only=true"
+        f"/v1/sessions/conv_alice/resources/terminals/terminal_bash_s1/{attach_endpoint}?read_only=true"
     ]
 
     interactive_factory = _FakeRunnerWSFactory(_FakeRunnerWSConn())
     set_runner_ws_factory(interactive_factory)
     with pytest.raises(WebSocketDisconnect) as exc_info:
         with TestClient(app).websocket_connect(
-            "/v1/sessions/conv_alice/resources/terminals/terminal_bash_s1/attach",
+            f"/v1/sessions/conv_alice/resources/terminals/terminal_bash_s1/{attach_endpoint}",
             headers={"X-Forwarded-Email": "viewer@example.com"},
         ):
             pass
@@ -521,7 +535,9 @@ async def test_attach_terminal_read_grant_only_allows_read_only_proxy() -> None:
     assert interactive_factory.calls == []
 
 
-async def test_attach_terminal_proxies_to_runner_ws_factory(app: FastAPI) -> None:
+async def test_attach_terminal_proxies_to_runner_ws_factory(
+    app: FastAPI, attach_endpoint: str
+) -> None:
     """
     When a runner WS factory is set, the server proxies frames
     instead of running tmux locally.
@@ -538,7 +554,7 @@ async def test_attach_terminal_proxies_to_runner_ws_factory(app: FastAPI) -> Non
     set_runner_ws_factory(factory)
 
     with TestClient(app).websocket_connect(
-        "/v1/sessions/conv_ws/resources/terminals/terminal_bash_s1/attach?read_only=true"
+        f"/v1/sessions/conv_ws/resources/terminals/terminal_bash_s1/{attach_endpoint}?read_only=true"
     ) as ws:
         # The runner emits one binary frame, then closes cleanly.
         msg = ws.receive_bytes()
@@ -547,11 +563,12 @@ async def test_attach_terminal_proxies_to_runner_ws_factory(app: FastAPI) -> Non
             ws.receive_bytes()
 
     assert factory.calls == [
-        "/v1/sessions/conv_ws/resources/terminals/terminal_bash_s1/attach?read_only=true"
+        f"/v1/sessions/conv_ws/resources/terminals/terminal_bash_s1/{attach_endpoint}?read_only=true"
     ]
 
 
 async def test_attach_terminal_proxy_forwards_browser_bytes_to_runner(
+    attach_endpoint: str,
     app: FastAPI,
 ) -> None:
     """
@@ -571,7 +588,7 @@ async def test_attach_terminal_proxy_forwards_browser_bytes_to_runner(
     set_runner_ws_factory(factory)
 
     with TestClient(app).websocket_connect(
-        "/v1/sessions/conv_ws/resources/terminals/terminal_bash_s1/attach"
+        f"/v1/sessions/conv_ws/resources/terminals/terminal_bash_s1/{attach_endpoint}"
     ) as ws:
         ws.send_bytes(b"ls\n")
         # Trigger the close path so the test exits.
@@ -588,6 +605,7 @@ async def test_attach_terminal_proxy_forwards_browser_bytes_to_runner(
 
 
 async def test_attach_terminal_runner_close_propagates_close_code(
+    attach_endpoint: str,
     app: FastAPI,
 ) -> None:
     """
@@ -609,7 +627,7 @@ async def test_attach_terminal_runner_close_propagates_close_code(
     set_runner_ws_factory(factory)
 
     with TestClient(app).websocket_connect(
-        "/v1/sessions/conv_ws/resources/terminals/terminal_bash_missing/attach"
+        f"/v1/sessions/conv_ws/resources/terminals/terminal_bash_missing/{attach_endpoint}"
     ) as ws:
         with pytest.raises(WebSocketDisconnect) as exc_info:
             ws.receive_bytes()
@@ -621,6 +639,7 @@ async def test_attach_terminal_runner_close_propagates_close_code(
 
 
 async def test_attach_terminal_local_fallback_missing_closes_4404(
+    attach_endpoint: str,
     app: FastAPI,
 ) -> None:
     """
@@ -630,7 +649,7 @@ async def test_attach_terminal_local_fallback_missing_closes_4404(
     :param app: The FastAPI app fixture.
     """
     with TestClient(app).websocket_connect(
-        "/v1/sessions/conv_local/resources/terminals/terminal_bash_nope/attach"
+        f"/v1/sessions/conv_local/resources/terminals/terminal_bash_nope/{attach_endpoint}"
     ) as ws:
         with pytest.raises(WebSocketDisconnect) as exc_info:
             ws.receive_bytes()
@@ -639,6 +658,7 @@ async def test_attach_terminal_local_fallback_missing_closes_4404(
 
 
 async def test_attach_terminal_local_fallback_uses_control_mode(
+    attach_endpoint: str,
     app: FastAPI,
     server_registry: TerminalRegistry,
     tmp_path: Path,
@@ -668,9 +688,53 @@ async def test_attach_terminal_local_fallback_uses_control_mode(
     )
 
     with TestClient(app).websocket_connect(
-        "/v1/sessions/conv_local_attach/resources/terminals/terminal_bash_s1/attach"
+        f"/v1/sessions/conv_local_attach/resources/terminals/terminal_bash_s1/{attach_endpoint}"
         "?read_only=true&transport=pty"
     ):
         pass
 
     assert calls == [(str(tmp_path / "bash-s1.sock"), "main", True)]
+
+
+async def test_existing_attach_never_falls_back_to_old_runner(app: FastAPI) -> None:
+    """An unsupported existing-only route must not dial the mutating route."""
+    paths: list[str] = []
+
+    def old_runner(path: str):
+        paths.append(path)
+        raise RuntimeError("runner has no attach-existing endpoint")
+
+    set_runner_ws_factory(old_runner)
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/conv_abc/resources/terminals/terminal_bash_s1/attach-existing?read_only=true"
+    ) as ws:
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_bytes()
+
+    assert closed.value.code == 4500
+    assert paths == [
+        "/v1/sessions/conv_abc/resources/terminals/terminal_bash_s1/attach-existing?read_only=true"
+    ]
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+async def test_existing_attach_local_fallback_refuses_deferred_start(
+    app: FastAPI,
+    server_registry: TerminalRegistry,
+    tmp_path: Path,
+    read_only: bool,
+) -> None:
+    """The single-process fallback cannot release a deferred native command."""
+    instance = _make_running_instance("tui", "main", tmp_path)
+    instance.tmux_start_on_attach = True
+    _seed_registry(server_registry, "conv_local", [instance])
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/conv_local/resources/terminals/terminal_tui_main/attach-existing"
+        f"?read_only={str(read_only).lower()}"
+    ) as ws:
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_bytes()
+
+    assert closed.value.code == 4404
+    assert closed.value.reason == "terminal requires interactive attachment"
+    assert server_registry.get("conv_local", "tui", "main") is instance

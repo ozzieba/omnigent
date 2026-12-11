@@ -8925,6 +8925,29 @@ def create_runner_app(
         terminal_id: str,
         read_only: bool = Query(default=False),
     ) -> None:
+        await _terminal_resource_attach(
+            websocket, session_id, terminal_id, read_only, existing_only=False
+        )
+
+    @app.websocket("/v1/sessions/{session_id}/resources/terminals/{terminal_id}/attach-existing")
+    async def existing_terminal_resource_attach_ws(
+        websocket: WebSocket,
+        session_id: str,
+        terminal_id: str,
+        read_only: bool = Query(default=False),
+    ) -> None:
+        await _terminal_resource_attach(
+            websocket, session_id, terminal_id, read_only, existing_only=True
+        )
+
+    async def _terminal_resource_attach(
+        websocket: WebSocket,
+        session_id: str,
+        terminal_id: str,
+        read_only: bool,
+        *,
+        existing_only: bool,
+    ) -> None:
         await websocket.accept()
         entry = resolve_terminal_entry_by_resource_id(
             session_id,
@@ -8937,7 +8960,9 @@ def create_runner_app(
             else None
         )
         if entry is None or not entry.instance.running or not await entry.instance.is_alive():
-            if terminal_role == OMNIGENT_REPL_TERMINAL_ROLE:
+            if existing_only:
+                entry = None
+            elif terminal_role == OMNIGENT_REPL_TERMINAL_ROLE:
                 entry = await _recreate_repl_terminal(session_id, terminal_id)
             elif terminal_role == QWEN_NATIVE_TERMINAL_ROLE:
                 entry = await _recreate_qwen_terminal(session_id, terminal_id)
@@ -8949,21 +8974,31 @@ def create_runner_app(
                     reason="terminal resource not found or not running",
                 )
                 return
-        _repop_task = asyncio.create_task(
-            _repop_pending_cost_popup_on_attach(
-                session_id,
-                str(entry.instance.socket_path),
-                entry.instance.tmux_target,
+        if existing_only and entry.instance.tmux_start_on_attach:
+            # The tmux client-attached hook releases a deferred native process.
+            await websocket.close(
+                code=WS_CLOSE_TERMINAL_NOT_FOUND,
+                reason="terminal requires interactive attachment",
             )
-        )
-        _COST_POPUP_REPOP_TASKS.add(_repop_task)
-        _repop_task.add_done_callback(_COST_POPUP_REPOP_TASKS.discard)
+            return
+        if not existing_only:
+            _repop_task = asyncio.create_task(
+                _repop_pending_cost_popup_on_attach(
+                    session_id,
+                    str(entry.instance.socket_path),
+                    entry.instance.tmux_target,
+                )
+            )
+            _COST_POPUP_REPOP_TASKS.add(_repop_task)
+            _repop_task.add_done_callback(_COST_POPUP_REPOP_TASKS.discard)
         await bridge_tmux_control_to_websocket(
             websocket,
             socket_path=str(entry.instance.socket_path),
             tmux_target=entry.instance.tmux_target,
             read_only=read_only,
-            on_client_interaction=entry.instance.note_client_interaction,
+            on_client_interaction=(
+                None if existing_only and read_only else entry.instance.note_client_interaction
+            ),
         )
 
     # Reused by the loopback direct-attach listener (see
